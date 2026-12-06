@@ -8,12 +8,14 @@ import os
 import threading
 import sys
 import unittest
+from unittest import mock
 
 import support
 import test_main as main_test
 
 config = support.module("config")
 entry = support.module("__main__")
+runfile = support.module("runfile")
 update = support.module("update")
 
 PAGE_LINE = r"^page: http://127\.0\.0\.1:\d+/\n$"
@@ -78,6 +80,30 @@ class QuietStartTest(unittest.TestCase):
                     clock, opened = main_test.FakeClock(write), []
                     result = self.started(*flags, opened=opened, clock=clock.clock, sleep=clock.sleep)
                 self.assertEqual((result, opened, self.boxes), ((0, line + "\n", ""), [], shown))
+
+    def test_a_quiet_start_over_a_run_file_left_before_the_boot_serves_its_page(self):
+        # Mutation: the claim's live test without the stale check. Red: "already running", as the LaunchAgent's
+        # start printed at every login on the Mac on 12-05, its run file's pid another process's after the reboot.
+        self.run_file.parent.mkdir(parents=True, exist_ok=True)
+        record = {"pid": os.getppid(), "port": 49155, "version": update.RUNNING_VERSION, "secret": "s" * 32,
+                  "started": None}  # alive, as the pid that knowledge-agent had by then
+        self.run_file.write_text(json.dumps(record), encoding="utf-8")
+        written = os.stat(self.run_file).st_mtime - 86_400  # last written a day ago
+        os.utime(self.run_file, (written, written))
+        booted, asked, real = written + 3_600, [], runfile.RunFile  # the reboot an hour after the write
+
+        def checked(folder, **seams):  # this start's run file with the pid's start faked: a minute after the reboot
+            def stale(pid, path):
+                asked.append(pid)
+                return runfile.proven_stale(pid, path, process_start=lambda pid: booted + 60)
+            return real(folder, stale=stale, **seams)
+
+        opened = []
+        with mock.patch.object(runfile, "RunFile", checked):
+            code, out, err = self.started("--quiet", opened=opened)
+        self.assertRegex(out, PAGE_LINE)  # served, never "already running"
+        self.assertEqual((code, err, opened, self.boxes, asked), (0, "", [], [], [os.getppid()]))
+        self.assertFalse(self.run_file.exists())  # its own record, released at its stop
 
     def test_a_quiet_start_that_fails_still_shows_its_line(self):
         # Mutation: every box silenced under --quiet. Red: a failed start at logon says nothing.

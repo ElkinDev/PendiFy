@@ -2,7 +2,11 @@
 
 A start creates the file exclusively. When the file is already there and names a live process other than
 this one, the start stops; a file whose pid is gone, or that names no pid, is taken over. A live pid is
-asked of the system through ctypes on Windows (os.kill there would end the process) and os.kill elsewhere.
+asked of the system through ctypes on Windows (os.kill there would end the process) and os.kill elsewhere. Off
+Windows a live pid holds the file only while the file is not proven stale (proven_stale): one whose pid's process
+started after the file was last written (ps's lstart on macOS, /proc/<pid>/stat on Linux) names another process's pid
+by then and is taken over. A start that cannot be read keeps the holder, the system's boot decides nothing, and no
+process is ended off Windows. The answer is asked once per record a start reads (RunFile._live).
 A refused remove or create is told apart before it is read as another start that won the race: a config
 folder that takes no new file, or a run file still there with no live holder when the re-read window ends,
 stops this start; only a live holder's record read within the window is that other start.
@@ -15,15 +19,18 @@ The record also carries the holder's version and a replace secret, written at th
 newer copy started over it posts the secret to the holder's page, POST /replace, and the holder stops as its quit
 does (__main__.py). A record with neither, as an older copy writes it, reads version None and secret None.
 
-The record's `started` is the holder's creation time: a newer copy whose post gets no 202 ends the older one by
-its pid only once terminate proves the pid is still that holder, and evicts the stale file of a holder whose
-pid another process has now.
+The record's `started` is the holder's creation time on Windows, None elsewhere (process_started): a newer copy
+whose post gets no 202 ends the older one by its pid only once terminate proves the pid is still that holder, and
+evicts the stale file of a holder whose pid another process has now.
 """
+import datetime
 import errno
 import json
 import ntpath
 import os
 import secrets
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -50,6 +57,12 @@ ENDED, NOT_OURS, REFUSED = "ended", "not-ours", "refused"
 _PYTHON_IMAGES = ("python.exe", "pythonw.exe")
 # An older record's file proves its holder started after the boot only when written this long after it.
 BOOT_MARGIN_SECONDS = 2.0
+# Off Windows a run file is proven stale by its pid's start only past this margin: a start is read to about a second
+# (ps's lstart; Linux's past /proc/stat's btime), and a doubt keeps the holder.
+CLOCK_MARGIN_SECONDS = 2.0
+# How long ps may run on macOS before its read counts as failed.
+COMMAND_SECONDS = 2.0
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 class FolderNotWritable(PermissionError):
@@ -212,6 +225,65 @@ def _boot_instant():
     return time.time() - _kernel32().GetTickCount64() / 1000
 
 
+def _process_start(pid):
+    """The instant the process `pid` started, in seconds since the epoch, off Windows: on macOS ps's lstart, to the
+    second; on Linux /proc/<pid>/stat's starttime past /proc/stat's btime, the boot. OSError on another system, when
+    the pid is gone or the read fails; ValueError when what it reads names no instant."""
+    if sys.platform == "darwin":
+        return _lstart(_command("/bin/ps", "-o", "lstart=", "-p", str(pid)))
+    if sys.platform.startswith("linux"):
+        ticks = _proc_start_ticks(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace"))
+        booted = _proc_btime(Path("/proc/stat").read_text(encoding="ascii", errors="replace"))
+        return booted + ticks / os.sysconf("SC_CLK_TCK")
+    raise _off_windows(pid)
+
+
+def _command(*command):
+    """What `command` prints, run in the C locale and in UTC, so ps's lstart has the same words and clock on every
+    Mac; OSError when it cannot run, ends with an error or runs past COMMAND_SECONDS."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=COMMAND_SECONDS,
+                              env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"})
+    except subprocess.TimeoutExpired:
+        raise OSError(errno.ETIMEDOUT, "the command ran past its bound", command[0]) from None
+    if done.returncode != 0:
+        raise OSError(f"{command[0]} ended with {done.returncode}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def _proc_btime(text):
+    """The boot in seconds since the epoch from /proc/stat's text, its line "btime 1796467200"; ValueError when it
+    names none."""
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        if name == "btime":
+            return int(value)
+    raise ValueError("/proc/stat names no btime")
+
+
+def _lstart(text):
+    """The start in seconds since the epoch from what `ps -o lstart=` prints in the C locale and in UTC, "Sat Dec  5
+    11:05:12 2026"; ValueError when it names none. Read by hand, since strptime's month names follow the locale."""
+    words = text.split()
+    if len(words) != 5:
+        raise ValueError(f"ps names no start time: {text!r}")
+    hour, minute, second = (int(part) for part in words[3].split(":"))
+    month = _MONTHS.index(words[1]) + 1  # ValueError for a word that names no month in the C locale
+    return datetime.datetime(int(words[4]), month, int(words[2]), hour, minute, second,
+                             tzinfo=datetime.timezone.utc).timestamp()
+
+
+def _proc_start_ticks(text):
+    """The start in clock ticks after the boot from /proc/<pid>/stat's text, its 22nd field, counted past the
+    process's name in parentheses, which may itself hold a space or a parenthesis; ValueError when it names none."""
+    if ")" not in text:
+        raise ValueError(f"/proc/<pid>/stat names no process: {text!r}")
+    fields = text.rpartition(")")[2].split()  # the third field first
+    if len(fields) < 20:
+        raise ValueError(f"/proc/<pid>/stat is cut short: {text!r}")
+    return int(fields[19])
+
+
 def _written_after(path, instant):
     """True when the run file at `path` was last written after `instant`, in seconds since the epoch; False when it
     is gone."""
@@ -260,11 +332,40 @@ def terminate(pid, started, path, probe=_probe, boot_instant=_boot_instant, end=
     return Answer(ENDED)
 
 
+def proven_stale(pid, path, process_start=_process_start):
+    """True when the run file at `path`, whose record names the live pid `pid`, is proven stale: its pid's process
+    started more than CLOCK_MARGIN_SECONDS after the file was last written, so the pid is another process's now, since
+    the holder wrote the file after it started. False when that is not proven: a start read before it, a read that
+    fails (OSError, ValueError), or the file gone keeps the holder, as a live pid kept it before this check. The
+    system's boot is not read: a file written before it is no proof, since a clock set forward after the boot can
+    move the boot read past a live holder's write. It only decides: no process is opened or ended. The seam a test
+    fakes, so no test runs ps: `process_start(pid)` the pid's start in seconds since the epoch."""
+    try:
+        written = os.stat(path).st_mtime
+    except OSError:
+        return False
+    try:
+        return process_start(pid) > written + CLOCK_MARGIN_SECONDS
+    except (OSError, ValueError):
+        return False  # the start unread: the live pid keeps the file, as before this check
+
+
+def _stale_off_windows(pid, path):
+    """proven_stale with this system's own reads, off Windows only: on Windows a live pid keeps its file as before,
+    and only terminate reads a pid's identity there."""
+    return os.name != "nt" and proven_stale(pid, path)
+
+
 class RunFile:
-    def __init__(self, folder, pid=None, alive=pid_alive, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, folder, pid=None, alive=pid_alive, clock=time.monotonic, sleep=time.sleep,
+                 stale=_stale_off_windows):
         self.path = Path(folder) / FILE_NAME
         self._pid = os.getpid() if pid is None else pid
         self._alive = alive
+        # stale(pid, path): True when the run file at path, naming the live pid, is proven stale (proven_stale).
+        self._stale = stale
+        # stale's answer for each record read, by its items: asked once, not at each REREAD_STEP of a wait.
+        self._verdicts = {}
         self._clock = clock
         self._sleep = sleep
         self._held = False
@@ -295,7 +396,8 @@ class RunFile:
                 record = self._read()
                 if self._live(record) is not None:
                     return record
-                try:  # a holder that is gone, or a file that names none: taken over while it holds the record read
+                try:  # a holder that is gone or proven stale, or a file that names none: taken over while it holds
+                    # the record read
                     self._take_aside(record)
                 except FileNotFoundError:
                     pass
@@ -475,14 +577,20 @@ class RunFile:
                 self._sleep(REFUSED_STEP)
 
     def _live_holder(self):
-        """The record of a live process other than this one, or None."""
+        """The record of a live process other than this one whose run file is not proven stale (_live), or None."""
         return self._live(self._read())
 
     def _live(self, holder):
-        """`holder`, a record read, when it names a live process other than this one; else None."""
-        if holder is not None and holder["pid"] != self._pid and self._alive(holder["pid"]):
-            return holder
-        return None
+        """`holder`, a record read, when it names a live process other than this one whose run file `stale` does not
+        prove stale (off Windows: its pid's process started after the file was written); else None. The pid is asked
+        at each read; stale's answer once per record, kept in _verdicts, so a wait's re-reads of one record run no ps
+        on a Mac. The cost: a pid reused while one start re-reads the same record is seen only by the next start."""
+        if holder is None or holder["pid"] == self._pid or not self._alive(holder["pid"]):
+            return None
+        key = tuple(sorted(holder.items()))
+        if key not in self._verdicts:
+            self._verdicts[key] = self._stale(holder["pid"], self.path)
+        return None if self._verdicts[key] else holder
 
     def _read(self, path=None):
         """The record in the run file, or in `path`; None when it is gone, unreadable or names no pid."""
