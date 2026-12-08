@@ -2,6 +2,7 @@
 the bounded retry of a write or remove a reader refuses, and the wait's end when the closing holder's pid dies."""
 import json
 import os
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -29,6 +30,11 @@ class RunFileTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name) / "a config folder"
         self.path = self.folder / runfile.FILE_NAME
+        # The pids here are numbers the alive seam answers for, so each is also taken as the PendiFy that wrote its
+        # record: telling a holder from another program is test_runfile_identity's.
+        identity = mock.patch.object(runfile, "is_holder", lambda record, path: True)
+        identity.start()
+        self.addCleanup(identity.stop)
 
     def start(self, pid):
         return runfile.RunFile(self.folder, pid=pid, alive=lambda pid: True)
@@ -300,8 +306,8 @@ class RunFileTest(unittest.TestCase):
             with self.subTest(started=name):
                 self.path.write_text(json.dumps({"pid": HOLDER, "port": PORT, "started": value}), encoding="utf-8")
                 self.assertIsNone(self.start(OTHER).claim().get("started", "missing"))
-        own = runfile.process_started()  # this process's own creation time, read on its pseudo handle
-        if os.name == "nt":  # FILETIME counts 100 ns from 1601; this test process started less than a day ago
+        own = runfile.process_started()  # this process's own creation time, read on its pseudo handle or by sysctl
+        if os.name == "nt" or sys.platform == "darwin":  # FILETIME counts 100 ns from 1601; started under a day ago
             age = time.time() - (own / 10**7 - 11_644_473_600)
             self.assertTrue(0 < age < 86_400, age)
         else:

@@ -197,6 +197,11 @@ class MainCommandTest(unittest.TestCase):
         self.no_client = Path(tmp.name) / "no client" / "lockfile"
         self.beeps = []  # what the entry point's beep seam heard: every run passes it, so no test run beeps
         self.boxes = []  # what the message box seam showed: every run passes it, so no test run shows one
+        # A holder here is a live process the case names (the one that started the test, or a child), never a
+        # PendiFy: each is taken as the copy that wrote its record. Telling them apart is test_runfile_identity's.
+        identity = unittest.mock.patch.object(runfile, "is_holder", lambda record, path: True)
+        identity.start()
+        self.addCleanup(identity.stop)
 
     def fake(self, answer):
         fake = support.FakeWorker(answer)

@@ -16,7 +16,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import codes, config, icon, plate_almena, qr, sponsor_art, update
+from . import codes, config, icon, plate_almena, qr, runfile, sponsor_art, update
 
 ADDRESS = "127.0.0.1"
 MAX_FORM_BYTES = 4096
@@ -1307,7 +1307,21 @@ def _handler(page):
                 return self._send(200, "text/html; charset=utf-8", page.render(lang))
             if path == "/state":
                 return self._send(200, "application/json", json.dumps(page.state_json(lang)))
+            if path == runfile.PROOF_PATH:
+                return self._prove()
             return self._refuse(404)
+
+        def _prove(self):
+            """GET /holder: the proof of the run file's secret for the nonce asked (runfile.ask_page), so a start tells
+            this copy's page from another program on its port while the secret never leaves the run file; 404 before
+            the publish writes a secret, 400 for a nonce ask_page never sends."""
+            secret = page.run.secret if page.run is not None else None
+            if secret is None:
+                return self._refuse(404)
+            nonce = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("nonce", [""])[0]
+            if not runfile.valid_nonce(nonce):
+                return self._refuse(400)
+            return self._send(200, "text/plain; charset=utf-8", runfile.holder_proof(secret, nonce))
 
         def _drain(self):
             """What the socket holds, up to DRAIN_BYTES, for a body with no usable length: read while bytes

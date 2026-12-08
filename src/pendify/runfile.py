@@ -18,12 +18,25 @@ does (__main__.py). A record with neither, as an older copy writes it, reads ver
 The record's `started` is the holder's creation time: a newer copy whose post gets no 202 ends the older one by
 its pid only once terminate proves the pid is still that holder, and evicts the stale file of a holder whose
 pid another process has now.
+
+A live pid is not enough to hold the file: after a reboot the system hands the old holder's pid to any process (on
+macOS, a system service a minute after login). The pid's process holds it only when is_holder finds it is PendiFy:
+its command line names the package (`-m pendify`, read on Windows and macOS through the system, never searched by
+name); its creation time equals the record's `started`, when both are known; a record whose holder cannot be told
+by that time is not older than the last boot; and where the record names a port and a secret, the page on that
+port does not answer GET /holder with a proof of another secret. A file that fails any test is stale: taken over as
+a dead holder's file is, never trusted.
 """
 import errno
+import hashlib
+import hmac
+import http.client
 import json
 import ntpath
 import os
 import secrets
+import struct
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -50,6 +63,20 @@ ENDED, NOT_OURS, REFUSED = "ended", "not-ours", "refused"
 _PYTHON_IMAGES = ("python.exe", "pythonw.exe")
 # An older record's file proves its holder started after the boot only when written this long after it.
 BOOT_MARGIN_SECONDS = 2.0
+# What the command line of a holder holds: every start of PendiFy runs `python -m pendify` (install.ps1, install.sh,
+# the macOS launcher, autostart.py and a restart).
+PROGRAM = "pendify"
+# The page's proof route, a GET a start asks of the port the record names: a hex nonce in, the HMAC of the nonce under
+# the record's secret out, so the secret itself never leaves the run file. Asked for at most PROOF_SECONDS.
+PROOF_PATH = "/holder"
+PROOF_SECONDS = 1.0
+NONCE_HEX = 32
+# ask_page's three answers: the page proved the secret; a page answered with another proof; no proof either way.
+PROVEN, REFUTED, UNKNOWN = "proven", "refuted", "unknown"
+_FILETIME_EPOCH = 11_644_473_600  # seconds from 1601-01-01 to 1970-01-01: FILETIME counts 100 ns ticks from 1601
+_PROCESS_COMMAND_LINE_INFORMATION = 60  # NtQueryInformationProcess's class for the command line, Windows 8.1 on
+# sysctl's names on macOS: CTL_KERN, KERN_ARGMAX, KERN_PROCARGS2, KERN_PROC with KERN_PROC_PID, KERN_BOOTTIME.
+_CTL_KERN, _KERN_ARGMAX, _KERN_PROCARGS2, _KERN_PROC, _KERN_PROC_PID, _KERN_BOOTTIME = 1, 8, 49, 14, 1, 21
 
 
 class FolderNotWritable(PermissionError):
@@ -164,12 +191,112 @@ def _off_windows(pid):
 
 
 def process_started():
-    """This process's creation time, the 100 ns FILETIME integer GetProcessTimes gives for GetCurrentProcess: the
-    holder's identity in its record. None on a platform with no kernel32."""
-    if os.name != "nt":
+    """This process's creation time, a FILETIME integer (100 ns ticks since 1601), the holder's identity in its record:
+    on Windows what GetProcessTimes gives for GetCurrentProcess, on macOS the start sysctl gives for this pid. None on
+    another system, or when macOS refuses the read."""
+    if os.name == "nt":
+        kernel32 = _kernel32()
+        return _creation_time(kernel32, kernel32.GetCurrentProcess())
+    try:
+        return _process_start(os.getpid())
+    except OSError:
         return None
+
+
+def _process_start(pid):
+    """The creation time of the process `pid`, a FILETIME integer as process_started gives it; None on a system other
+    than Windows and macOS. OSError when the system refuses the read or the pid names no process."""
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = _kernel32()
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return _creation_time(kernel32, handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    if sys.platform != "darwin":
+        return None
+    raw = _sysctl((_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid), 1024)  # one struct kinfo_proc, 648 bytes, or none
+    if len(raw) < 16:
+        raise ProcessLookupError(errno.ESRCH, "no process has this pid", str(pid))
+    seconds, micros = struct.unpack_from("=qi", raw)  # kp_proc.p_starttime, a struct timeval, opens the struct
+    return (seconds + _FILETIME_EPOCH) * 10**7 + micros * 10
+
+
+def command_line(pid):
+    """The command line of the process `pid` as one text: on Windows the one NtQueryInformationProcess gives, on macOS
+    the arguments KERN_PROCARGS2 gives, joined by spaces; None on another system. OSError when the system refuses the
+    read (another user's process) or the pid names no process."""
+    if os.name == "nt":
+        return _windows_command_line(pid)
+    if sys.platform != "darwin":
+        return None
+    argmax = struct.unpack("=i", _sysctl((_CTL_KERN, _KERN_ARGMAX), 4))[0]
+    return _procargs(_sysctl((_CTL_KERN, _KERN_PROCARGS2, pid), argmax), pid)
+
+
+def _procargs(raw, pid):
+    """The arguments in a KERN_PROCARGS2 answer joined by spaces: argc as a C int, the executable's path, its NUL
+    padding, then argc NUL-terminated arguments and the environment. OSError when the answer is cut short."""
+    argc = struct.unpack_from("=i", raw)[0] if len(raw) >= 4 else 0
+    parts = raw[4:].split(b"\0")[1:]  # the executable's path dropped
+    first = next((index for index, part in enumerate(parts) if part), len(parts))  # past the padding
+    arguments = parts[first:first + argc]
+    if argc <= 0 or len(arguments) < argc:
+        raise OSError(errno.EIO, "the arguments of the process are cut short", str(pid))
+    return " ".join(argument.decode("utf-8", "replace") for argument in arguments)
+
+
+def _sysctl(names, size):
+    """What sysctl answers on macOS for the MIB `names`, up to `size` bytes; OSError with its errno when it refuses."""
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
+    libc.sysctl.restype = ctypes.c_int
+    libc.sysctl.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+    mib = (ctypes.c_int * len(names))(*names)
+    buffer = ctypes.create_string_buffer(size)
+    length = ctypes.c_size_t(size)
+    if libc.sysctl(mib, len(names), buffer, ctypes.byref(length), None, 0) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), " ".join(map(str, names)))
+    return buffer.raw[:length.value]
+
+
+def _windows_command_line(pid):
+    """The command line of the process `pid` on Windows: opened with PROCESS_QUERY_LIMITED_INFORMATION, which a process
+    of this user always grants, and read with NtQueryInformationProcess; OSError when either is refused."""
+    import ctypes
+    from ctypes import wintypes
+
+    class UnicodeString(ctypes.Structure):
+        _fields_ = (("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", ctypes.c_void_p))
+
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    ntdll.NtQueryInformationProcess.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                                ctypes.POINTER(wintypes.ULONG))
     kernel32 = _kernel32()
-    return _creation_time(kernel32, kernel32.GetCurrentProcess())
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.ULONG(0)  # the first call only asks the size: it answers STATUS_INFO_LENGTH_MISMATCH
+        ntdll.NtQueryInformationProcess(handle, _PROCESS_COMMAND_LINE_INFORMATION, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(max(size.value, ctypes.sizeof(UnicodeString)))
+        status = ntdll.NtQueryInformationProcess(handle, _PROCESS_COMMAND_LINE_INFORMATION, buffer, len(buffer),
+                                                 ctypes.byref(size))
+        if status < 0:
+            raise OSError(errno.EIO, f"NtQueryInformationProcess answered 0x{status & 0xFFFFFFFF:08X}", str(pid))
+        text = UnicodeString.from_buffer(buffer)  # its Buffer points into the same buffer, past the struct
+        return ctypes.wstring_at(text.Buffer, text.Length // 2) if text.Length else ""
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _probe(pid):
@@ -206,10 +333,14 @@ def _end(pid, created):
 
 
 def _boot_instant():
-    """The instant this system booted, in seconds since the epoch: now less GetTickCount64's milliseconds."""
-    if os.name != "nt":
-        raise _off_windows(0)
-    return time.time() - _kernel32().GetTickCount64() / 1000
+    """The instant this system booted, in seconds since the epoch: on Windows now less GetTickCount64's milliseconds,
+    on macOS kern.boottime. OSError on another system or when the read is refused."""
+    if os.name == "nt":
+        return time.time() - _kernel32().GetTickCount64() / 1000
+    if sys.platform != "darwin":
+        raise OSError(errno.ENOSYS, "the boot is read only on Windows and macOS")
+    seconds, micros = struct.unpack_from("=qi", _sysctl((_CTL_KERN, _KERN_BOOTTIME), 16))  # a struct timeval
+    return seconds + micros / 10**6
 
 
 def _written_after(path, instant):
@@ -260,11 +391,96 @@ def terminate(pid, started, path, probe=_probe, boot_instant=_boot_instant, end=
     return Answer(ENDED)
 
 
+def holder_proof(secret, nonce):
+    """The proof of `secret` for `nonce`, both texts: the hex HMAC-SHA256 of the nonce under the secret, what the
+    holder's page answers to GET /holder and what is_holder expects of it."""
+    return hmac.new(secret.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+
+
+def valid_nonce(nonce):
+    """True when `nonce` is what ask_page sends: NONCE_HEX lower-case hex digits."""
+    return isinstance(nonce, str) and len(nonce) == NONCE_HEX and all(digit in "0123456789abcdef" for digit in nonce)
+
+
+def ask_page(port, secret, timeout=PROOF_SECONDS):
+    """What the page on 127.0.0.1:`port` answers to GET /holder with a new nonce: PROVEN when it is the proof of
+    `secret`; REFUTED when a 200 carries anything else, a page that holds another secret or is not PendiFy's;
+    UNKNOWN for any other answer, none in `timeout`, or a refused connection: an older copy's page has no such route,
+    and a page may be stopping."""
+    nonce = secrets.token_hex(NONCE_HEX // 2)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", f"{PROOF_PATH}?nonce={nonce}")
+        answer = connection.getresponse()
+        status, body = answer.status, answer.read(256)
+    except (OSError, http.client.HTTPException):
+        return UNKNOWN
+    finally:
+        connection.close()
+    if status != 200:
+        return UNKNOWN
+    return PROVEN if hmac.compare_digest(body.strip(), holder_proof(secret, nonce).encode()) else REFUTED
+
+
+def _before_boot(record, path, boot_instant):
+    """True when the holder `record` names started more than BOOT_MARGIN_SECONDS before the last boot, so it died
+    with the system: its `started` when the record has one, else the run file's last write. False when the boot or
+    the file cannot be read."""
+    try:
+        boot = boot_instant() - BOOT_MARGIN_SECONDS
+        if record["started"] is not None:
+            return record["started"] / 10**7 - _FILETIME_EPOCH < boot
+        return os.stat(path).st_mtime < boot
+    except OSError:
+        return False
+
+
+def is_holder(record, path, command=None, process_start=None, boot_instant=None, ask=None):
+    """True when the live pid `record` names, read from the run file at `path`, is the holder that wrote it, a running
+    PendiFy; False when the file is stale. In order:
+    - its command line, `command(pid)`, must hold PROGRAM; a line the system refuses to read is another user's
+      process, or one gone, never this user's PendiFy; None (a system with no reader) decides nothing;
+    - with the record's `started`, the pid's own creation time, `process_start(pid)`, must equal it: equal, the pid is
+      that very process; a time that cannot be read decides nothing;
+    - a holder not told by that time must not be older than the boot, `boot_instant()` (_before_boot);
+    - where the record names a port and a secret and is not closing, the page on that port must not refute the
+      secret, `ask(port, secret)`; an older copy's page, which has no proof route, refutes nothing.
+    The seams default to the system's reads, looked up when called, so a test replaces them here or on the module."""
+    command = command or command_line
+    process_start = process_start or _process_start
+    boot_instant = boot_instant or _boot_instant
+    ask = ask or ask_page
+    pid = record["pid"]
+    try:
+        line = command(pid)
+    except OSError:
+        return False
+    if line is not None and PROGRAM not in line:
+        return False
+    created = None
+    if record["started"] is not None:
+        try:
+            created = process_start(pid)
+        except OSError:
+            created = None
+        if created is not None and created != record["started"]:
+            return False
+    if created is None and _before_boot(record, path, boot_instant):
+        return False
+    if not record["closing"] and record["port"] is not None and record["secret"] is not None:
+        return ask(record["port"], record["secret"]) != REFUTED
+    return True
+
+
 class RunFile:
-    def __init__(self, folder, pid=None, alive=pid_alive, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, folder, pid=None, alive=pid_alive, clock=time.monotonic, sleep=time.sleep, identify=None):
         self.path = Path(folder) / FILE_NAME
         self._pid = os.getpid() if pid is None else pid
         self._alive = alive
+        # identify(record): True when the live pid of a record read is the holder that wrote it (is_holder, looked up
+        # when called); its answer kept per record, so a wait that re-reads the same record asks once.
+        self._identify = identify
+        self._verdicts = {}
         self._clock = clock
         self._sleep = sleep
         self._held = False
@@ -479,10 +695,19 @@ class RunFile:
         return self._live(self._read())
 
     def _live(self, holder):
-        """`holder`, a record read, when it names a live process other than this one; else None."""
-        if holder is not None and holder["pid"] != self._pid and self._alive(holder["pid"]):
+        """`holder`, a record read, when it names a live process other than this one that is the holder that wrote it
+        (is_holder); else None, so the file is stale and taken over."""
+        if holder is not None and holder["pid"] != self._pid and self._alive(holder["pid"]) and self._proven(holder):
             return holder
         return None
+
+    def _proven(self, holder):
+        """The identify verdict on `holder`, asked once per record."""
+        key = tuple(sorted(holder.items()))
+        if key not in self._verdicts:
+            identify = self._identify or (lambda record: is_holder(record, self.path))
+            self._verdicts[key] = identify(holder)
+        return self._verdicts[key]
 
     def _read(self, path=None):
         """The record in the run file, or in `path`; None when it is gone, unreadable or names no pid."""

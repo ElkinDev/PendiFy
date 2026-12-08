@@ -5,9 +5,11 @@ page not known yet); a start that fails still shows its line. Without the flag b
 """
 import json
 import os
+import subprocess
 import threading
 import sys
 import unittest
+from unittest import mock
 
 import support
 import test_main as main_test
@@ -15,6 +17,8 @@ import test_main as main_test
 config = support.module("config")
 entry = support.module("__main__")
 update = support.module("update")
+runfile = support.module("runfile")
+REAL_IS_HOLDER = runfile.is_holder  # read before MainCommandTest.setUp takes every holder as PendiFy
 
 PAGE_LINE = r"^page: http://127\.0\.0\.1:\d+/\n$"
 WORKER = "http://127.0.0.1:9"
@@ -78,6 +82,25 @@ class QuietStartTest(unittest.TestCase):
                     clock, opened = main_test.FakeClock(write), []
                     result = self.started(*flags, opened=opened, clock=clock.clock, sleep=clock.sleep)
                 self.assertEqual((result, opened, self.boxes), ((0, line + "\n", ""), [], shown))
+
+    @unittest.skipUnless(os.name == "nt" or sys.platform == "darwin", "a process is read only on Windows and macOS")
+    def test_a_quiet_start_over_a_run_file_whose_pid_another_program_has_now_serves_its_page(self):
+        # Mutation: the claim without the identity check, as 0.1.15. Red: "already running", the Mac's start at login
+        # on 12-05 and 12-08, its run file's pid handed to a system service by the reboot.
+        if runfile.PROGRAM in sys.executable:
+            self.skipTest("this interpreter's own path names the package")
+        other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(other.wait, 30)
+        self.addCleanup(other.stdin.close)  # it ends by itself once its input closes: no process is ended
+        self.run_file.parent.mkdir(parents=True, exist_ok=True)
+        self.run_file.write_text(json.dumps({"pid": other.pid, "port": 49155, "version": update.RUNNING_VERSION,
+                                             "secret": "0123456789abcdef" * 2, "started": None}), encoding="utf-8")
+        opened = []
+        with mock.patch.object(runfile, "is_holder", REAL_IS_HOLDER):
+            code, out, err = self.started("--quiet", opened=opened)
+        self.assertEqual((code, err, opened, self.boxes), (0, "", [], []))
+        self.assertRegex(out, PAGE_LINE)
+        self.assertFalse(self.run_file.exists())  # its own file, released at its stop
 
     def test_a_quiet_start_that_fails_still_shows_its_line(self):
         # Mutation: every box silenced under --quiet. Red: a failed start at logon says nothing.
