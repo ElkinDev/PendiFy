@@ -143,7 +143,8 @@ class RunFileTest(unittest.TestCase):
         with refusal, self.assertRaises(PermissionError):
             start.publish(PORT)
         # the claim's record, untouched
-        self.assertEqual(self.record(), {"pid": HOLDER, "port": None, "version": update.RUNNING_VERSION})
+        self.assertEqual(self.record(), {"pid": HOLDER, "port": None, "version": update.RUNNING_VERSION,
+                                         "started": runfile.process_started()})
         self.assertEqual((len(calls), sleeps, self.temps()),
                          (runfile.REFUSED_TRIES, [runfile.REFUSED_STEP] * (runfile.REFUSED_TRIES - 1), []))
 
@@ -166,7 +167,8 @@ class RunFileTest(unittest.TestCase):
         self.assertTrue(start.wait_released(holder, 15.0))
         self.assertEqual((self.record()["pid"], now[0]), (HOLDER, runfile.REREAD_STEP))  # ended by the pid alone
         self.assertIsNone(start.claim())  # taken over
-        self.assertEqual(self.record(), {"pid": OTHER, "port": None, "version": update.RUNNING_VERSION})
+        self.assertEqual(self.record(), {"pid": OTHER, "port": None, "version": update.RUNNING_VERSION,
+                                         "started": runfile.process_started()})
 
     def test_publish_writes_the_version_and_a_secret_and_claim_hands_them_back(self):
         # Mutation: publish writes {pid, port} as before. Red: the record carries no version and no secret.

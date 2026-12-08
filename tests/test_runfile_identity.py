@@ -138,22 +138,57 @@ class HolderIdentityTest(unittest.TestCase):
         self.taken_over(self.start(command=refused))
         self.write(started=STARTED)
         self.assertEqual(self.start(process_start=refused, boot=refused).claim()["pid"], HOLDER)
-        self.write()  # no time recorded: the boot is asked, and it cannot be read
-        self.assertEqual(self.start(command=lambda pid: None, process_start=never, boot=refused).claim()["pid"], HOLDER)
+        # Mutation: an unread start time on a record with no time taken as stale. Red: a 0.1.15 holder whose start
+        # the system refuses to read loses its file.
+        self.write()  # no time recorded: the boot and the pid's start are asked, and neither can be read
+        self.assertEqual(self.start(command=lambda pid: None, process_start=refused, boot=refused).claim()["pid"],
+                         HOLDER)
 
-    def test_the_verdict_is_asked_once_per_record(self):
-        # Mutation: no verdict kept. Red: a 15 s wait for a closing holder asks the system every 50 ms.
+    def test_a_record_with_no_time_is_stale_once_its_pid_started_after_the_write(self):
+        # Mutation: no start test on a record with no time. Red: a start killed between its claim and its publish,
+        # no reboot since, whose pid went to a pip update run from PendiFy's own venv, blocks every start.
+        # Mutation: no margin on that test. Red: the true holder, its start read a second after its own write, loses
+        # its file.
+        written = AFTER_BOOT
+        venv_pip = "/Users/someone/Library/Application Support/pendify/venv/bin/python -m pip install -U pendify"
+        for name, created, kept in (("a venv pip process, started after the write", written + 30, False),
+                                    ("the holder, its start read within the margin", written + 1, True)):
+            with self.subTest(pid=name):
+                record = self.write(mtime=written, port=None, secret=None, version="0.1.15")
+                start = self.start(command=lambda pid: venv_pip, ask=never,
+                                   process_start=lambda pid, created=created: (int(created) + EPOCH) * 10**7)
+                if kept:
+                    self.assertEqual(start.claim()["pid"], HOLDER)
+                    self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), record)
+                else:
+                    self.taken_over(start)
+
+    def test_the_claim_writes_its_start_time(self):
+        # Mutation: the claim writes {pid, port, version} as 0.1.15 did. Red: a claim left by a killed start is told
+        # by no creation time.
+        start = runfile.RunFile(self.folder, pid=OTHER, alive=lambda pid: True)
+        with mock.patch.object(runfile, "process_started", lambda: STARTED):
+            self.assertIsNone(start.claim())
+            self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["started"], STARTED)
+        start.publish(PORT)  # the publish keeps the claim's time, never read again
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["started"], STARTED)
+
+    def test_a_stale_verdict_is_asked_once_and_a_live_one_at_each_read(self):
+        # Mutation: no verdict kept. Red: a 15 s wait re-reading a stale record asks the system every 50 ms.
+        # Mutation: the live verdict kept too. Red: a closing holder's pid that goes to another program within the
+        # wait still reads as the holder, and that start ends on "page not known".
         self.write(started=STARTED, closing=True)
-        asked = []
+        asked, verdict = [], {"live": True}
         start = runfile.RunFile(self.folder, pid=OTHER, alive=lambda pid: True,
-                                identify=lambda record: asked.append(record["pid"]) or True)
+                                identify=lambda record: asked.append(record["pid"]) or verdict["live"])
         holder = start.claim()
-        start.wait_released(holder, 0)
-        start.wait_released(holder, 0)
-        self.assertEqual(asked, [HOLDER])
-        self.write(started=STARTED)  # its record written again, no longer closing: asked again
-        start.claim()
-        self.assertEqual(asked, [HOLDER, HOLDER])
+        self.assertEqual(holder["pid"], HOLDER)
+        self.assertFalse(start.wait_released(holder, 0))
+        self.assertEqual(asked, [HOLDER, HOLDER])  # asked again: the holder may be gone by now
+        verdict["live"] = False  # its pid went to another program
+        self.assertTrue(start.wait_released(holder, 0))
+        self.assertTrue(start.wait_released(holder, 0))
+        self.assertEqual(asked, [HOLDER, HOLDER, HOLDER])  # the stale verdict kept, never asked again
 
 
 class SystemReadTest(unittest.TestCase):

@@ -435,6 +435,17 @@ def _before_boot(record, path, boot_instant):
         return False
 
 
+def _started_after_written(path, pid, process_start):
+    """True when the process `pid` started more than BOOT_MARGIN_SECONDS after the run file at `path` was last
+    written, so it is not the holder that wrote it: a holder writes its file after it starts. False when its start or
+    the file cannot be read."""
+    try:
+        created = process_start(pid)
+        return created is not None and created / 10**7 - _FILETIME_EPOCH > os.stat(path).st_mtime + BOOT_MARGIN_SECONDS
+    except OSError:
+        return False
+
+
 def is_holder(record, path, command=None, process_start=None, boot_instant=None, ask=None):
     """True when the live pid `record` names, read from the run file at `path`, is the holder that wrote it, a running
     PendiFy; False when the file is stale. In order:
@@ -443,6 +454,9 @@ def is_holder(record, path, command=None, process_start=None, boot_instant=None,
     - with the record's `started`, the pid's own creation time, `process_start(pid)`, must equal it: equal, the pid is
       that very process; a time that cannot be read decides nothing;
     - a holder not told by that time must not be older than the boot, `boot_instant()` (_before_boot);
+    - with no `started` (a record of 0.1.15 or before), the pid's process must not have started after the file's last
+      write (_started_after_written): a pid handed on to another process of this user, one run from PendiFy's own
+      venv included, is not the holder; a time that cannot be read decides nothing;
     - where the record names a port and a secret and is not closing, the page on that port must not refute the
       secret, `ask(port, secret)`; an older copy's page, which has no proof route, refutes nothing.
     The seams default to the system's reads, looked up when called, so a test replaces them here or on the module."""
@@ -467,6 +481,8 @@ def is_holder(record, path, command=None, process_start=None, boot_instant=None,
             return False
     if created is None and _before_boot(record, path, boot_instant):
         return False
+    if record["started"] is None and _started_after_written(path, pid, process_start):
+        return False
     if not record["closing"] and record["port"] is not None and record["secret"] is not None:
         return ask(record["port"], record["secret"]) != REFUTED
     return True
@@ -478,17 +494,19 @@ class RunFile:
         self._pid = os.getpid() if pid is None else pid
         self._alive = alive
         # identify(record): True when the live pid of a record read is the holder that wrote it (is_holder, looked up
-        # when called); its answer kept per record, so a wait that re-reads the same record asks once.
+        # when called). A stale verdict is kept per record, so a wait that re-reads a stale record asks once; a live
+        # one is asked again at each read, as the pid may go to another program while the same record is re-read.
         self._identify = identify
-        self._verdicts = {}
+        self._stale = set()
         self._clock = clock
         self._sleep = sleep
         self._held = False
         self._port = None
         # The replace secret, made at the publish: the page's /replace answers only a post that carries it.
         self.secret = None
-        # This process's creation time, written at the publish: a newer copy ends this one by its pid only when
-        # the pid's own creation time equals it.
+        # This process's creation time, written from the claim on: a start that meets the record tells this process
+        # from another that has its pid by it, and a newer copy ends this one by its pid only when the pid's own
+        # creation time equals it.
         self.started = None
 
     def claim(self):
@@ -525,10 +543,15 @@ class RunFile:
                 if holder is not None:
                     return holder
                 continue
+            if self.started is None:
+                self.started = process_started()
             with os.fdopen(handle, "w", encoding="utf-8") as out:
                 # The version from the claim on: a start of the same version that meets this one before its publish
-                # reads it as the same version, never as an older copy to replace.
-                json.dump({"pid": self._pid, "port": None, "version": update.RUNNING_VERSION}, out)
+                # reads it as the same version, never as an older copy to replace. The creation time from the claim
+                # on: a claim left by a start killed before its publish names its pid only while that pid is this
+                # process.
+                json.dump({"pid": self._pid, "port": None, "version": update.RUNNING_VERSION,
+                           "started": self.started}, out)
             self._held = True
             return None
         raise FileExistsError("the run file came back after every take-over")
@@ -702,12 +725,16 @@ class RunFile:
         return None
 
     def _proven(self, holder):
-        """The identify verdict on `holder`, asked once per record."""
+        """The identify verdict on `holder`: a stale record stays stale, so that verdict is kept and never asked
+        again; a live one is asked at each read."""
         key = tuple(sorted(holder.items()))
-        if key not in self._verdicts:
-            identify = self._identify or (lambda record: is_holder(record, self.path))
-            self._verdicts[key] = identify(holder)
-        return self._verdicts[key]
+        if key in self._stale:
+            return False
+        identify = self._identify or (lambda record: is_holder(record, self.path))
+        if identify(holder):
+            return True
+        self._stale.add(key)
+        return False
 
     def _read(self, path=None):
         """The record in the run file, or in `path`; None when it is gone, unreadable or names no pid."""
